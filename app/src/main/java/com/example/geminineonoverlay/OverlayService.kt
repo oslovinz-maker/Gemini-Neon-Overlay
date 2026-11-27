@@ -310,13 +310,14 @@ class OverlayService : Service() {
 
         thread(start = true, isDaemon = true, name = "GeminiRequestThread") {
             val reply = try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=$geminiApiKey")
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
                     connectTimeout = 15000
                     readTimeout = 20000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    setRequestProperty("x-goog-api-key", geminiApiKey.trim())
                 }
 
                 val systemHint = "Réponds en français de façon concise et naturelle pour une lecture à voix haute."
@@ -343,12 +344,17 @@ class OverlayService : Service() {
                 conn.disconnect()
 
                 if (code !in 200..299) {
-                    "Erreur Gemini ($code)."
+                    val errMsg = try {
+                        JSONObject(body).optJSONObject("error")?.optString("message")
+                    } catch (_: Exception) {
+                        null
+                    }
+                    "Erreur Gemini ($code) : ${errMsg ?: body.take(140)}"
                 } else {
                     extractGeminiText(body)
                 }
-            } catch (_: Exception) {
-                "Erreur réseau en contactant Gemini."
+            } catch (e: Exception) {
+                "Erreur réseau : ${e.localizedMessage ?: "inconnue"}"
             }
 
             mainHandler.post {
