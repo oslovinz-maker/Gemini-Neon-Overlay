@@ -46,7 +46,7 @@ import kotlin.math.sqrt
 
 class OverlayService : Service() {
 
-    private val geminiApiKey = "COLLE_TA_CLE_API_GEMINI_ICI"
+    private val geminiApiKey = "AQ.Ab8RN6JBFwFQnpGxq9kHye4mFvaeQULBiUsS3e_B9wDqsqsSkw"
 
     private lateinit var windowManager: WindowManager
     private lateinit var neonButton: NeonVoiceView
