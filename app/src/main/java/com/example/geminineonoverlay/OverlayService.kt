@@ -2,10 +2,16 @@ package com.example.geminineonoverlay
 
 import android.Manifest
 import android.animation.ValueAnimator
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -27,6 +33,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.TextView
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,6 +53,8 @@ class OverlayService : Service() {
 
     companion object {
         const val ACTION_HANDLE_USER_TEXT = "com.example.geminineonoverlay.ACTION_HANDLE_USER_TEXT"
+        private const val CHANNEL_ID = "gemini_neon_overlay_channel"
+        private const val NOTIFICATION_ID = 1001
     }
 
     private val geminiApiKey = "AQ.Ab8RN6JBFwFQnpGxq9kHye4mFvaeQULBiUsS3e_B9wDqsqsSkw"
@@ -57,6 +66,7 @@ class OverlayService : Service() {
     private var captionView: TextView? = null
     private var captionParams: WindowManager.LayoutParams? = null
     private var isCaptionAttached = false
+    private var isButtonAttached = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -73,6 +83,19 @@ class OverlayService : Service() {
 
     private var smoothedLevel = 0f
     private var peakLevel = 0f
+
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_ON) {
+                mainHandler.postDelayed({
+                    ensureOverlayAttached()
+                    if (!isInteracting && !isSpeaking && shouldListen) {
+                        startVoicePulse()
+                    }
+                }, 300L)
+            }
+        }
+    }
 
     private val hideCaptionRunnable = Runnable {
         hideCaptionBubble()
@@ -92,6 +115,9 @@ class OverlayService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteToForeground()
+        ensureOverlayAttached()
+
         if (intent?.action == ACTION_HANDLE_USER_TEXT) {
             val userText = intent.getStringExtra(VoicePromptActivity.EXTRA_RECOGNIZED_TEXT)?.trim().orEmpty()
             if (userText.isEmpty()) {
@@ -112,6 +138,8 @@ class OverlayService : Service() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         neonButton = NeonVoiceView(this)
+
+        promoteToForeground()
 
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) {
@@ -173,7 +201,10 @@ class OverlayService : Service() {
                     }
                     buttonParams.x = initialX + dx
                     buttonParams.y = initialY + dy
-                    windowManager.updateViewLayout(neonButton, buttonParams)
+                    try {
+                        windowManager.updateViewLayout(neonButton, buttonParams)
+                    } catch (_: Exception) {
+                    }
                     syncCaptionPosition()
                     true
                 }
@@ -195,8 +226,77 @@ class OverlayService : Service() {
             }
         }
 
-        windowManager.addView(neonButton, buttonParams)
+        val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(screenReceiver, filter)
+        }
+
+        ensureOverlayAttached()
         startVoicePulse()
+    }
+
+    private fun promoteToForeground() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Assistant flottant Gemini",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm.createNotificationChannel(channel)
+        }
+
+        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Gemini Overlay actif")
+            .setContentText("Appui long pour parler • Double appui pour fermer")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .build()
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            try {
+                startForeground(NOTIFICATION_ID, notification)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun ensureOverlayAttached() {
+        if (!::windowManager.isInitialized || !::neonButton.isInitialized) return
+        try {
+            if (!isButtonAttached) {
+                windowManager.addView(neonButton, buttonParams)
+                isButtonAttached = true
+            } else {
+                windowManager.updateViewLayout(neonButton, buttonParams)
+            }
+        } catch (_: IllegalStateException) {
+            try {
+                windowManager.updateViewLayout(neonButton, buttonParams)
+                isButtonAttached = true
+            } catch (_: Exception) {
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun handleShortTap() {
@@ -291,6 +391,7 @@ class OverlayService : Service() {
     }
 
     private fun showCaptionBubble(message: String, autoHideMs: Long? = null) {
+        ensureOverlayAttached()
         val tv = captionView ?: return
         val params = captionParams ?: return
 
@@ -631,14 +732,19 @@ class OverlayService : Service() {
         stopVoicePulse()
         hideCaptionBubble()
         try {
+            unregisterReceiver(screenReceiver)
+        } catch (_: Exception) {
+        }
+        try {
             tts?.shutdown()
         } catch (_: Exception) {
         }
-        if (::windowManager.isInitialized && ::neonButton.isInitialized) {
+        if (::windowManager.isInitialized && ::neonButton.isInitialized && isButtonAttached) {
             try {
                 windowManager.removeView(neonButton)
             } catch (_: Exception) {
             }
+            isButtonAttached = false
         }
         super.onDestroy()
     }
