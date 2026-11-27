@@ -17,13 +17,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
-import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
@@ -48,6 +44,10 @@ import kotlin.math.sqrt
 
 class OverlayService : Service() {
 
+    companion object {
+        const val ACTION_HANDLE_USER_TEXT = "com.example.geminineonoverlay.ACTION_HANDLE_USER_TEXT"
+    }
+
     private val geminiApiKey = "AQ.Ab8RN6JBFwFQnpGxq9kHye4mFvaeQULBiUsS3e_B9wDqsqsSkw"
 
     private lateinit var windowManager: WindowManager
@@ -65,7 +65,6 @@ class OverlayService : Service() {
     private var audioRecord: AudioRecord? = null
     private var readerThread: Thread? = null
 
-    private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
@@ -77,6 +76,22 @@ class OverlayService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_HANDLE_USER_TEXT) {
+            val userText = intent.getStringExtra(VoicePromptActivity.EXTRA_RECOGNIZED_TEXT)?.trim().orEmpty()
+            if (userText.isEmpty()) {
+                neonButton.setThinkingState(false)
+                isInteracting = false
+                showCaptionBubble("Aucune parole détectée.", 2500L)
+                startVoicePulse()
+            } else {
+                showCaptionBubble("Toi : $userText\n✨ Réflexion en cours...")
+                askGeminiAndSpeak(userText)
+            }
+        }
+        return START_STICKY
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -271,84 +286,20 @@ class OverlayService : Service() {
             return
         }
 
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            speakResponse("La reconnaissance vocale n'est pas disponible sur cet appareil.")
-            return
-        }
-
         stopAudioReaderOnly()
         isInteracting = true
         neonButton.setThinkingState(true)
-        showCaptionBubble("🎙️ Écoute en cours...")
+        showCaptionBubble("🎙️ Parle maintenant...")
 
-        speechRecognizer?.destroy()
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        speechRecognizer = recognizer
-
-        recognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {
-                val lvl = ((rmsdB + 2f) / 10f).coerceIn(0f, 1f)
-                neonButton.updateVoiceLevel(lvl, max(peakLevel * 0.9f, lvl))
-            }
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                showCaptionBubble("✨ Réflexion en cours...")
-            }
-
-            override fun onError(error: Int) {
-                cleanupRecognizer()
-                speakResponse("Je n'ai pas bien entendu.")
-            }
-
-            override fun onResults(results: Bundle?) {
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val userText = matches?.firstOrNull()?.trim()
-                cleanupRecognizer()
-
-                if (userText.isNullOrEmpty()) {
-                    speakResponse("Je n'ai pas compris.")
-                    return
-                }
-
-                showCaptionBubble("Toi : $userText\n✨ Réflexion en cours...")
-                askGeminiAndSpeak(userText)
-            }
-
-            override fun onPartialResults(partialResults: Bundle?) {
-                val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val current = partials?.firstOrNull()?.trim()
-                if (!current.isNullOrEmpty()) {
-                    showCaptionBubble("🎙️ $current")
-                }
-            }
-
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fr-FR")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        val promptIntent = Intent(this, VoicePromptActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
 
         try {
-            recognizer.startListening(intent)
+            startActivity(promptIntent)
         } catch (_: Exception) {
-            cleanupRecognizer()
             finishInteractionAndResumePulse()
         }
-    }
-
-    private fun cleanupRecognizer() {
-        try {
-            speechRecognizer?.stopListening()
-            speechRecognizer?.destroy()
-        } catch (_: Exception) {
-        }
-        speechRecognizer = null
     }
 
     private fun askGeminiAndSpeak(prompt: String) {
@@ -585,7 +536,6 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
-        cleanupRecognizer()
         stopVoicePulse()
         hideCaptionBubble()
         try {
