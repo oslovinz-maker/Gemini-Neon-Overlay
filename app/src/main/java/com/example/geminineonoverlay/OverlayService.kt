@@ -12,6 +12,8 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -23,66 +25,24 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import androidx.core.content.ContextCompat
-import java.io.File
+import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var neonButton: NeonVoiceView
-    private var mediaRecorder: MediaRecorder? = null
-    private var currentTempFile: File? = null
-    private val handler = Handler(Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var shouldListen = true
+    private var audioRecord: AudioRecord? = null
+    private var readerThread: Thread? = null
+
     private var smoothedLevel = 0f
     private var peakLevel = 0f
-    private var zeroReadsCount = 0
-
-    private val voiceRunnable = object : Runnable {
-        override fun run() {
-            if (!shouldListen) return
-
-            val rawAmp = try {
-                mediaRecorder?.maxAmplitude ?: -1
-            } catch (_: Exception) {
-                -1
-            }
-
-            // Si MediaRecorder a planté ou s'est arrêté, on le relance proprement
-            if (rawAmp < 0 || mediaRecorder == null) {
-                restartRecorderSafely()
-                handler.postDelayed(this, 120)
-                return
-            }
-
-            // Sur certains appareils, maxAmplitude peut rester bloqué à 0 si le recorder stagne
-            if (rawAmp == 0) {
-                zeroReadsCount++
-                if (zeroReadsCount > 80) { // ~4 secondes de 0 strict
-                    zeroReadsCount = 0
-                    restartRecorderSafely()
-                }
-            } else {
-                zeroReadsCount = 0
-            }
-
-            val normalized = ((rawAmp - 150f) / 3500f).coerceIn(0f, 1f)
-
-            smoothedLevel = if (normalized > smoothedLevel) {
-                smoothedLevel + (normalized - smoothedLevel) * 0.65f
-            } else {
-                smoothedLevel + (normalized - smoothedLevel) * 0.22f
-            }
-
-            peakLevel = max(peakLevel * 0.92f, smoothedLevel)
-            neonButton.updateVoiceLevel(smoothedLevel, peakLevel)
-
-            handler.postDelayed(this, 45)
-        }
-    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -150,91 +110,143 @@ class OverlayService : Service() {
         if (shouldListen) {
             stopVoicePulse()
         } else {
-            shouldListen = true
             startVoicePulse()
         }
     }
 
     private fun startVoicePulse() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            shouldListen = false
+            neonButton.setActiveState(false, micMissing = true)
+            return
+        }
+
+        stopAudioReaderOnly()
         shouldListen = true
-
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            neonButton.setActiveState(false, micMissing = true)
-            return
-        }
-
+        smoothedLevel = 0f
+        peakLevel = 0f
         neonButton.setActiveState(true, micMissing = false)
-        restartRecorderSafely()
-        handler.removeCallbacks(voiceRunnable)
-        handler.post(voiceRunnable)
-    }
 
-    private fun releaseRecorderOnly() {
-        try {
-            mediaRecorder?.stop()
-        } catch (_: Exception) {
-        }
-        try {
-            mediaRecorder?.release()
-        } catch (_: Exception) {
-        }
-        mediaRecorder = null
+        val sampleRate = 16000
+        val channelConfig = AudioFormat.CHANNEL_IN_MONO
+        val audioFormat = AudioFormat.ENCODING_PCM_16BIT
+        val minBuffer = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+        if (minBuffer <= 0) return
 
-        try {
-            currentTempFile?.delete()
-        } catch (_: Exception) {
-        }
-        currentTempFile = null
-    }
+        val bufferSize = max(minBuffer, 2048)
 
-    private fun restartRecorderSafely() {
-        if (!shouldListen) return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            neonButton.setActiveState(false, micMissing = true)
-            return
-        }
-
-        releaseRecorderOnly()
-
-        try {
-            val tempFile = File.createTempFile("neon_voice_amp", ".3gp", cacheDir)
-            currentTempFile = tempFile
-
-            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                MediaRecorder(this)
+        val recorder = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                AudioRecord.Builder()
+                    .setAudioSource(MediaRecorder.AudioSource.MIC)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(audioFormat)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(channelConfig)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufferSize)
+                    .build()
             } else {
                 @Suppress("DEPRECATION")
-                MediaRecorder()
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    sampleRate,
+                    channelConfig,
+                    audioFormat,
+                    bufferSize
+                )
             }
-
-            recorder.apply {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-                setOutputFormat(MediaRecorder.OutputFormat.THREE_GPP)
-                setAudioEncoder(MediaRecorder.AudioEncoder.AMR_NB)
-                setOutputFile(tempFile.absolutePath)
-                prepare()
-                start()
-                maxAmplitude
-            }
-
-            mediaRecorder = recorder
-            neonButton.setActiveState(true, micMissing = false)
+        } catch (_: SecurityException) {
+            shouldListen = false
+            neonButton.setActiveState(false, micMissing = true)
+            return
         } catch (_: Exception) {
-            mediaRecorder = null
+            return
+        }
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return
+        }
+
+        audioRecord = recorder
+
+        try {
+            recorder.startRecording()
+        } catch (_: Exception) {
+            stopAudioReaderOnly()
+            return
+        }
+
+        readerThread = thread(start = true, isDaemon = true, name = "NeonAudioLevelThread") {
+            val pcmBuffer = ShortArray(bufferSize / 2)
+            while (shouldListen) {
+                val readCount = try {
+                    recorder.read(pcmBuffer, 0, pcmBuffer.size)
+                } catch (_: Exception) {
+                    -1
+                }
+
+                if (readCount > 0) {
+                    var sumSquares = 0.0
+                    for (i in 0 until readCount) {
+                        val s = pcmBuffer[i].toDouble()
+                        sumSquares += s * s
+                    }
+                    val rms = sqrt(sumSquares / readCount).toFloat()
+
+                    // Sensibilité réglée pour la voix parlée
+                    val normalized = ((rms - 120f) / 2400f).coerceIn(0f, 1f)
+
+                    mainHandler.post {
+                        if (!shouldListen) return@post
+                        smoothedLevel = if (normalized > smoothedLevel) {
+                            smoothedLevel + (normalized - smoothedLevel) * 0.65f
+                        } else {
+                            smoothedLevel + (normalized - smoothedLevel) * 0.22f
+                        }
+                        peakLevel = max(peakLevel * 0.92f, smoothedLevel)
+                        neonButton.updateVoiceLevel(smoothedLevel, peakLevel)
+                    }
+                } else if (readCount < 0) {
+                    break
+                }
+            }
+        }
+    }
+
+    private fun stopAudioReaderOnly() {
+        shouldListen = false
+        try {
+            readerThread?.interrupt()
+        } catch (_: Exception) {
+        }
+        readerThread = null
+
+        val rec = audioRecord
+        audioRecord = null
+        if (rec != null) {
+            try {
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    rec.stop()
+                }
+            } catch (_: Exception) {
+            }
+            try {
+                rec.release()
+            } catch (_: Exception) {
+            }
         }
     }
 
     private fun stopVoicePulse() {
-        shouldListen = false
+        stopAudioReaderOnly()
         smoothedLevel = 0f
         peakLevel = 0f
-        zeroReadsCount = 0
-        handler.removeCallbacks(voiceRunnable)
-        releaseRecorderOnly()
         neonButton.setActiveState(false, micMissing = false)
     }
 
