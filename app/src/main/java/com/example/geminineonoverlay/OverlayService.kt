@@ -33,26 +33,44 @@ class OverlayService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var neonButton: NeonVoiceView
     private var mediaRecorder: MediaRecorder? = null
+    private var currentTempFile: File? = null
     private val handler = Handler(Looper.getMainLooper())
 
-    private var isListening = false
+    private var shouldListen = true
     private var smoothedLevel = 0f
     private var peakLevel = 0f
+    private var zeroReadsCount = 0
 
     private val voiceRunnable = object : Runnable {
         override fun run() {
-            if (!isListening) return
+            if (!shouldListen) return
 
             val rawAmp = try {
-                mediaRecorder?.maxAmplitude ?: 0
+                mediaRecorder?.maxAmplitude ?: -1
             } catch (_: Exception) {
-                0
+                -1
             }
 
-            // Sensibilité renforcée pour la voix parlée (souvent entre 800 et 8000)
-            val normalized = ((rawAmp - 180f) / 3800f).coerceIn(0f, 1f)
+            // Si MediaRecorder a planté ou s'est arrêté, on le relance proprement
+            if (rawAmp < 0 || mediaRecorder == null) {
+                restartRecorderSafely()
+                handler.postDelayed(this, 120)
+                return
+            }
 
-            // Montée rapide, redescente fluide
+            // Sur certains appareils, maxAmplitude peut rester bloqué à 0 si le recorder stagne
+            if (rawAmp == 0) {
+                zeroReadsCount++
+                if (zeroReadsCount > 80) { // ~4 secondes de 0 strict
+                    zeroReadsCount = 0
+                    restartRecorderSafely()
+                }
+            } else {
+                zeroReadsCount = 0
+            }
+
+            val normalized = ((rawAmp - 150f) / 3500f).coerceIn(0f, 1f)
+
             smoothedLevel = if (normalized > smoothedLevel) {
                 smoothedLevel + (normalized - smoothedLevel) * 0.65f
             } else {
@@ -80,7 +98,6 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
-        // Zone un peu plus large pour laisser respirer le halo néon
         val sizePx = (112 * resources.displayMetrics.density).toInt()
         val params = WindowManager.LayoutParams(
             sizePx,
@@ -130,15 +147,16 @@ class OverlayService : Service() {
     }
 
     private fun toggleVoicePulse() {
-        if (isListening) {
+        if (shouldListen) {
             stopVoicePulse()
         } else {
+            shouldListen = true
             startVoicePulse()
         }
     }
 
     private fun startVoicePulse() {
-        if (isListening) return
+        shouldListen = true
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -147,8 +165,45 @@ class OverlayService : Service() {
             return
         }
 
+        neonButton.setActiveState(true, micMissing = false)
+        restartRecorderSafely()
+        handler.removeCallbacks(voiceRunnable)
+        handler.post(voiceRunnable)
+    }
+
+    private fun releaseRecorderOnly() {
+        try {
+            mediaRecorder?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            mediaRecorder?.release()
+        } catch (_: Exception) {
+        }
+        mediaRecorder = null
+
+        try {
+            currentTempFile?.delete()
+        } catch (_: Exception) {
+        }
+        currentTempFile = null
+    }
+
+    private fun restartRecorderSafely() {
+        if (!shouldListen) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            neonButton.setActiveState(false, micMissing = true)
+            return
+        }
+
+        releaseRecorderOnly()
+
         try {
             val tempFile = File.createTempFile("neon_voice_amp", ".3gp", cacheDir)
+            currentTempFile = tempFile
+
             val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 MediaRecorder(this)
             } else {
@@ -163,32 +218,23 @@ class OverlayService : Service() {
                 setOutputFile(tempFile.absolutePath)
                 prepare()
                 start()
-                // Premier appel pour vider l'état initial
                 maxAmplitude
             }
 
             mediaRecorder = recorder
-            isListening = true
             neonButton.setActiveState(true, micMissing = false)
-            handler.post(voiceRunnable)
         } catch (_: Exception) {
-            stopVoicePulse()
+            mediaRecorder = null
         }
     }
 
     private fun stopVoicePulse() {
-        isListening = false
+        shouldListen = false
         smoothedLevel = 0f
         peakLevel = 0f
+        zeroReadsCount = 0
         handler.removeCallbacks(voiceRunnable)
-
-        try {
-            mediaRecorder?.stop()
-            mediaRecorder?.release()
-        } catch (_: Exception) {
-        }
-        mediaRecorder = null
-
+        releaseRecorderOnly()
         neonButton.setActiveState(false, micMissing = false)
     }
 
@@ -224,12 +270,12 @@ class OverlayService : Service() {
         private val innerHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
         private val idleAnimator = ValueAnimator.ofFloat(0f, (Math.PI * 2).toFloat()).apply {
-            duration = 2400L
+            duration = 2200L
             repeatCount = ValueAnimator.INFINITE
             interpolator = AccelerateDecelerateInterpolator()
             addUpdateListener { anim ->
                 idlePhase = anim.animatedValue as Float
-                if (!isActive || voiceLevel < 0.03f) {
+                if (isActive) {
                     invalidate()
                 }
             }
@@ -262,7 +308,6 @@ class OverlayService : Service() {
             val cy = height / 2f
             val baseRadius = 26f * d
 
-            // Couleurs selon l'état : cyan/violet néon quand actif, gris-bleu en pause, ambre si micro non autorisé
             val primaryColor = when {
                 isMicMissing -> Color.parseColor("#FF9E2C")
                 isActive -> Color.parseColor("#00F5FF")
@@ -282,12 +327,11 @@ class OverlayService : Service() {
 
             val dynamicBoost = max(voiceLevel, breath)
             val maxRadius = min(cx, cy) - (2f * d)
-            val buttonRadius = min(baseRadius * (1f + voiceLevel * 0.32f + breath), maxRadius * 0.72f)
+            val buttonRadius = min(baseRadius * (1f + voiceLevel * 0.34f + breath), maxRadius * 0.72f)
 
-            // 1. Halo néon diffus en arrière-plan
             val glowRadius = min(buttonRadius + (18f * d) + (voiceLevel * 22f * d), maxRadius)
             val glowAlpha = if (isActive) {
-                (65 + (dynamicBoost * 150)).toInt().coerceIn(0, 220)
+                (75 + (dynamicBoost * 150)).toInt().coerceIn(0, 225)
             } else {
                 35
             }
@@ -305,20 +349,18 @@ class OverlayService : Service() {
             )
             canvas.drawCircle(cx, cy, glowRadius, glowPaint)
 
-            // 2. Anneau d'onde réactif à la voix
-            if (isActive && peak > 0.04f) {
+            if (isActive && peak > 0.03f) {
                 val waveRadius = min(buttonRadius + (6f * d) + (peak * 20f * d), maxRadius)
                 pulseRingPaint.color = Color.argb(
-                    (peak * 190).toInt().coerceIn(0, 200),
+                    (peak * 195).toInt().coerceIn(0, 200),
                     Color.red(secondaryColor),
                     Color.green(secondaryColor),
                     Color.blue(secondaryColor)
                 )
-                pulseRingPaint.strokeWidth = (1.5f + peak * 2.5f) * d
+                pulseRingPaint.strokeWidth = (1.6f + peak * 2.5f) * d
                 canvas.drawCircle(cx, cy, waveRadius, pulseRingPaint)
             }
 
-            // 3. Disque principal sombre profond
             corePaint.shader = RadialGradient(
                 cx - buttonRadius * 0.25f,
                 cy - buttonRadius * 0.25f,
@@ -332,12 +374,10 @@ class OverlayService : Service() {
             )
             canvas.drawCircle(cx, cy, buttonRadius, corePaint)
 
-            // 4. Bordure néon principale
             outerRingPaint.color = primaryColor
             outerRingPaint.strokeWidth = (2.2f + voiceLevel * 3.2f) * d
             canvas.drawCircle(cx, cy, buttonRadius - outerRingPaint.strokeWidth / 2f, outerRingPaint)
 
-            // 5. Reflet supérieur discret pour le volume
             innerHighlightPaint.shader = RadialGradient(
                 cx,
                 cy - buttonRadius * 0.45f,
