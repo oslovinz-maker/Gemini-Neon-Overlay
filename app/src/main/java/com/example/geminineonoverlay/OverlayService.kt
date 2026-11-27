@@ -12,6 +12,7 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -29,6 +30,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
+import android.widget.TextView
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
@@ -50,6 +52,12 @@ class OverlayService : Service() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var neonButton: NeonVoiceView
+    private lateinit var buttonParams: WindowManager.LayoutParams
+
+    private var captionView: TextView? = null
+    private var captionParams: WindowManager.LayoutParams? = null
+    private var isCaptionAttached = false
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var shouldListen = true
@@ -63,6 +71,10 @@ class OverlayService : Service() {
 
     private var smoothedLevel = 0f
     private var peakLevel = 0f
+
+    private val hideCaptionRunnable = Runnable {
+        hideCaptionBubble()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -86,7 +98,7 @@ class OverlayService : Service() {
         }
 
         val sizePx = (112 * resources.displayMetrics.density).toInt()
-        val params = WindowManager.LayoutParams(
+        buttonParams = WindowManager.LayoutParams(
             sizePx,
             sizePx,
             layoutType,
@@ -97,6 +109,8 @@ class OverlayService : Service() {
             x = 100
             y = 280
         }
+
+        initCaptionBubble(layoutType)
 
         var initialX = 0
         var initialY = 0
@@ -113,8 +127,8 @@ class OverlayService : Service() {
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
                     longPressTriggered = false
-                    initialX = params.x
-                    initialY = params.y
+                    initialX = buttonParams.x
+                    initialY = buttonParams.y
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
                     mainHandler.postDelayed(longPressRunnable, 550L)
@@ -126,9 +140,10 @@ class OverlayService : Service() {
                     if (abs(dx) > 12 || abs(dy) > 12) {
                         mainHandler.removeCallbacks(longPressRunnable)
                     }
-                    params.x = initialX + dx
-                    params.y = initialY + dy
-                    windowManager.updateViewLayout(neonButton, params)
+                    buttonParams.x = initialX + dx
+                    buttonParams.y = initialY + dy
+                    windowManager.updateViewLayout(neonButton, buttonParams)
+                    syncCaptionPosition()
                     true
                 }
                 MotionEvent.ACTION_UP -> {
@@ -149,8 +164,102 @@ class OverlayService : Service() {
             }
         }
 
-        windowManager.addView(neonButton, params)
+        windowManager.addView(neonButton, buttonParams)
         startVoicePulse()
+    }
+
+    private fun initCaptionBubble(layoutType: Int) {
+        val d = resources.displayMetrics.density
+        val bg = GradientDrawable().apply {
+            cornerRadius = 16f * d
+            setColor(Color.parseColor("#E60B1220"))
+            setStroke((1.5f * d).toInt(), Color.parseColor("#8800F5FF"))
+        }
+
+        val tv = TextView(this).apply {
+            background = bg
+            setTextColor(Color.parseColor("#F8FAFC"))
+            textSize = 13f
+            maxWidth = (260 * d).toInt()
+            setPadding(
+                (14 * d).toInt(),
+                (10 * d).toInt(),
+                (14 * d).toInt(),
+                (10 * d).toInt()
+            )
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            layoutType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = buttonParams.x
+            y = buttonParams.y + buttonParams.height + (8 * d).toInt()
+        }
+
+        captionView = tv
+        captionParams = params
+    }
+
+    private fun syncCaptionPosition() {
+        val tv = captionView ?: return
+        val params = captionParams ?: return
+        if (!isCaptionAttached) return
+
+        val d = resources.displayMetrics.density
+        val screenW = resources.displayMetrics.widthPixels
+        val maxBubbleX = max(16, screenW - (276 * d).toInt())
+        params.x = buttonParams.x.coerceIn(16, maxBubbleX)
+        params.y = buttonParams.y + buttonParams.height + (8 * d).toInt()
+
+        try {
+            windowManager.updateViewLayout(tv, params)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showCaptionBubble(message: String, autoHideMs: Long? = null) {
+        val tv = captionView ?: return
+        val params = captionParams ?: return
+
+        mainHandler.removeCallbacks(hideCaptionRunnable)
+        tv.text = message
+
+        val d = resources.displayMetrics.density
+        val screenW = resources.displayMetrics.widthPixels
+        val maxBubbleX = max(16, screenW - (276 * d).toInt())
+        params.x = buttonParams.x.coerceIn(16, maxBubbleX)
+        params.y = buttonParams.y + buttonParams.height + (8 * d).toInt()
+
+        try {
+            if (!isCaptionAttached) {
+                windowManager.addView(tv, params)
+                isCaptionAttached = true
+            } else {
+                windowManager.updateViewLayout(tv, params)
+            }
+        } catch (_: Exception) {
+        }
+
+        if (autoHideMs != null && autoHideMs > 0L) {
+            mainHandler.postDelayed(hideCaptionRunnable, autoHideMs)
+        }
+    }
+
+    private fun hideCaptionBubble() {
+        mainHandler.removeCallbacks(hideCaptionRunnable)
+        val tv = captionView ?: return
+        if (isCaptionAttached) {
+            try {
+                windowManager.removeView(tv)
+            } catch (_: Exception) {
+            }
+            isCaptionAttached = false
+        }
     }
 
     private fun startVoiceConversation() {
@@ -158,6 +267,7 @@ class OverlayService : Service() {
             != PackageManager.PERMISSION_GRANTED
         ) {
             neonButton.setActiveState(false, micMissing = true)
+            showCaptionBubble("Permission micro manquante.", 3000L)
             return
         }
 
@@ -166,10 +276,10 @@ class OverlayService : Service() {
             return
         }
 
-        // Coupe AudioRecord pour laisser le micro à SpeechRecognizer
         stopAudioReaderOnly()
         isInteracting = true
         neonButton.setThinkingState(true)
+        showCaptionBubble("🎙️ Écoute en cours...")
 
         speechRecognizer?.destroy()
         val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
@@ -183,7 +293,9 @@ class OverlayService : Service() {
                 neonButton.updateVoiceLevel(lvl, max(peakLevel * 0.9f, lvl))
             }
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
+            override fun onEndOfSpeech() {
+                showCaptionBubble("✨ Réflexion en cours...")
+            }
 
             override fun onError(error: Int) {
                 cleanupRecognizer()
@@ -200,16 +312,25 @@ class OverlayService : Service() {
                     return
                 }
 
+                showCaptionBubble("Toi : $userText\n✨ Réflexion en cours...")
                 askGeminiAndSpeak(userText)
             }
 
-            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onPartialResults(partialResults: Bundle?) {
+                val partials = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val current = partials?.firstOrNull()?.trim()
+                if (!current.isNullOrEmpty()) {
+                    showCaptionBubble("🎙️ $current")
+                }
+            }
+
             override fun onEvent(eventType: Int, params: Bundle?) {}
         })
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fr-FR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
         }
 
@@ -300,14 +421,15 @@ class OverlayService : Service() {
     }
 
     private fun speakResponse(text: String) {
+        val estimatedMs = (text.length * 65L).coerceIn(2200L, 12000L)
+        showCaptionBubble("Gemini : $text", estimatedMs + 1500L)
+
         val engine = tts
         if (engine != null && ttsReady) {
             engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "gemini_reply_id")
-            // Relance le mode pulse après un délai estimé selon la longueur de la réponse
-            val estimatedMs = (text.length * 65L).coerceIn(1800L, 12000L)
             mainHandler.postDelayed({ finishInteractionAndResumePulse() }, estimatedMs)
         } else {
-            finishInteractionAndResumePulse()
+            mainHandler.postDelayed({ finishInteractionAndResumePulse() }, 2000L)
         }
     }
 
@@ -320,8 +442,10 @@ class OverlayService : Service() {
     private fun toggleVoicePulse() {
         if (shouldListen) {
             stopVoicePulse()
+            showCaptionBubble("Écoute en pause", 1500L)
         } else {
             startVoicePulse()
+            showCaptionBubble("Écoute active", 1500L)
         }
     }
 
@@ -463,6 +587,7 @@ class OverlayService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         cleanupRecognizer()
         stopVoicePulse()
+        hideCaptionBubble()
         try {
             tts?.stop()
             tts?.shutdown()
