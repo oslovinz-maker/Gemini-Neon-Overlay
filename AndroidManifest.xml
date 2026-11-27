@@ -17,3 +17,7 @@
 
     </application>
 </manifest>
+<service
+    android:name=".OverlayService"
+    android:enabled="true"
+    android:exported="false" />
