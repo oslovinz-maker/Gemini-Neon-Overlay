@@ -1,13 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
-        <service
-            android:name=".OverlayService"
-            android:enabled="true"
-            android:exported="false" />
-        android:label="Gemini Neon Overlay"
+        android:allowBackup="true"
+        android:label="GeminiNeonOverlay"
+        android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.Light.NoActionBar">
 
         <activity
@@ -19,6 +18,11 @@
             </intent-filter>
         </activity>
 
-    </application>
-</manifest>
+        <service
+            android:name=".OverlayService"
+            android:enabled="true"
+            android:exported="false" />
 
+    </application>
+
+</manifest>
