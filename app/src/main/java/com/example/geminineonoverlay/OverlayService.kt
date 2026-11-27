@@ -62,6 +62,9 @@ class OverlayService : Service() {
 
     private var shouldListen = true
     private var isInteracting = false
+    private var isSpeaking = false
+    private var lastTapTime = 0L
+
     private var audioRecord: AudioRecord? = null
     private var readerThread: Thread? = null
 
@@ -75,12 +78,24 @@ class OverlayService : Service() {
         hideCaptionBubble()
     }
 
+    private val resumeAfterSpeechRunnable = Runnable {
+        isSpeaking = false
+        finishInteractionAndResumePulse()
+    }
+
+    private val singleTapRunnable = Runnable {
+        if (!isInteracting) {
+            toggleVoicePulse()
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_HANDLE_USER_TEXT) {
             val userText = intent.getStringExtra(VoicePromptActivity.EXTRA_RECOGNIZED_TEXT)?.trim().orEmpty()
             if (userText.isEmpty()) {
+                isSpeaking = false
                 neonButton.setThinkingState(false)
                 isInteracting = false
                 showCaptionBubble("Aucune parole détectée.", 2500L)
@@ -135,6 +150,7 @@ class OverlayService : Service() {
 
         val longPressRunnable = Runnable {
             longPressTriggered = true
+            mainHandler.removeCallbacks(singleTapRunnable)
             startVoiceConversation()
         }
 
@@ -165,8 +181,8 @@ class OverlayService : Service() {
                     mainHandler.removeCallbacks(longPressRunnable)
                     if (!longPressTriggered) {
                         val moved = abs(event.rawX - initialTouchX) > 12 || abs(event.rawY - initialTouchY) > 12
-                        if (!moved && !isInteracting) {
-                            toggleVoicePulse()
+                        if (!moved) {
+                            handleShortTap()
                         }
                     }
                     true
@@ -181,6 +197,43 @@ class OverlayService : Service() {
 
         windowManager.addView(neonButton, buttonParams)
         startVoicePulse()
+    }
+
+    private fun handleShortTap() {
+        val now = System.currentTimeMillis()
+        val isDoubleTap = (now - lastTapTime) in 1L..320L
+        lastTapTime = now
+
+        if (isDoubleTap) {
+            mainHandler.removeCallbacks(singleTapRunnable)
+            stopSpeakingNow()
+            showCaptionBubble("Arrêt de l'overlay...", 900L)
+            mainHandler.postDelayed({
+                stopSelf()
+            }, 500L)
+            return
+        }
+
+        if (isSpeaking) {
+            stopSpeakingNow()
+            showCaptionBubble("Lecture coupée", 1400L)
+            finishInteractionAndResumePulse()
+            return
+        }
+
+        if (!isInteracting) {
+            mainHandler.removeCallbacks(singleTapRunnable)
+            mainHandler.postDelayed(singleTapRunnable, 320L)
+        }
+    }
+
+    private fun stopSpeakingNow() {
+        mainHandler.removeCallbacks(resumeAfterSpeechRunnable)
+        isSpeaking = false
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
     }
 
     private fun initCaptionBubble(layoutType: Int) {
@@ -286,6 +339,7 @@ class OverlayService : Service() {
             return
         }
 
+        stopSpeakingNow()
         stopAudioReaderOnly()
         isInteracting = true
         neonButton.setThinkingState(true)
@@ -317,7 +371,7 @@ class OverlayService : Service() {
                     JSONArray().put(
                         JSONObject().put(
                             "parts",
-                            JSONArray().put(JSONObject().put("text", "$systemHint\n\nUtilisateur :$prompt"))
+                            JSONArray().put(JSONObject().put("text", "$systemHint\n\nUtilisateur : $prompt"))
                         )
                     )
                 )
@@ -361,7 +415,7 @@ class OverlayService : Service() {
                             } catch (_: Exception) {
                                 null
                             }
-                            reply = "Erreur Gemini ($code) :${errMsg ?: "serveur occupé"}"
+                            reply = "Erreur Gemini ($code) : ${errMsg ?: "serveur occupé"}"
                             if (attempt < 2) {
                                 Thread.sleep(1500L)
                             }
@@ -371,7 +425,7 @@ class OverlayService : Service() {
                             } catch (_: Exception) {
                                 null
                             }
-                            reply = "Erreur Gemini ($code) :${errMsg ?: body.take(140)}"
+                            reply = "Erreur Gemini ($code) : ${errMsg ?: body.take(140)}"
                             break
                         }
                     } catch (e: Exception) {
@@ -404,19 +458,24 @@ class OverlayService : Service() {
     }
 
     private fun speakResponse(text: String) {
+        mainHandler.removeCallbacks(resumeAfterSpeechRunnable)
         val estimatedMs = (text.length * 65L).coerceIn(2200L, 12000L)
         showCaptionBubble("Gemini : $text", estimatedMs + 1500L)
 
         val engine = tts
         if (engine != null && ttsReady) {
+            isSpeaking = true
             engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "gemini_reply_id")
-            mainHandler.postDelayed({ finishInteractionAndResumePulse() }, estimatedMs)
+            mainHandler.postDelayed(resumeAfterSpeechRunnable, estimatedMs)
         } else {
-            mainHandler.postDelayed({ finishInteractionAndResumePulse() }, 2000L)
+            isSpeaking = false
+            mainHandler.postDelayed(resumeAfterSpeechRunnable, 2000L)
         }
     }
 
     private fun finishInteractionAndResumePulse() {
+        mainHandler.removeCallbacks(resumeAfterSpeechRunnable)
+        isSpeaking = false
         neonButton.setThinkingState(false)
         isInteracting = false
         startVoicePulse()
@@ -568,10 +627,10 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
+        stopSpeakingNow()
         stopVoicePulse()
         hideCaptionBubble()
         try {
-            tts?.stop()
             tts?.shutdown()
         } catch (_: Exception) {
         }
@@ -673,4 +732,66 @@ class OverlayService : Service() {
             val buttonRadius = min(baseRadius * (1f + voiceLevel * 0.34f + breath), maxRadius * 0.72f)
 
             val glowRadius = min(buttonRadius + (18f * d) + (voiceLevel * 22f * d), maxRadius)
-            val glowAlpha = if (
+            val glowAlpha = if (isActive || isThinking) {
+                (75 + (dynamicBoost * 150)).toInt().coerceIn(0, 225)
+            } else {
+                35
+            }
+            glowPaint.shader = RadialGradient(
+                cx,
+                cy,
+                max(glowRadius, 1f),
+                intArrayOf(
+                    Color.argb(glowAlpha, Color.red(primaryColor), Color.green(primaryColor), Color.blue(primaryColor)),
+                    Color.argb(glowAlpha / 3, Color.red(secondaryColor), Color.green(secondaryColor), Color.blue(secondaryColor)),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0.25f, 0.7f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, glowRadius, glowPaint)
+
+            if ((isActive || isThinking) && peak > 0.03f) {
+                val waveRadius = min(buttonRadius + (6f * d) + (peak * 20f * d), maxRadius)
+                pulseRingPaint.color = Color.argb(
+                    (peak * 195).toInt().coerceIn(0, 200),
+                    Color.red(secondaryColor),
+                    Color.green(secondaryColor),
+                    Color.blue(secondaryColor)
+                )
+                pulseRingPaint.strokeWidth = (1.6f + peak * 2.5f) * d
+                canvas.drawCircle(cx, cy, waveRadius, pulseRingPaint)
+            }
+
+            corePaint.shader = RadialGradient(
+                cx - buttonRadius * 0.25f,
+                cy - buttonRadius * 0.25f,
+                buttonRadius * 1.2f,
+                intArrayOf(
+                    Color.parseColor("#1E293B"),
+                    Color.parseColor("#090D16")
+                ),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, buttonRadius, corePaint)
+
+            outerRingPaint.color = primaryColor
+            outerRingPaint.strokeWidth = (2.2f + voiceLevel * 3.2f) * d
+            canvas.drawCircle(cx, cy, buttonRadius - outerRingPaint.strokeWidth / 2f, outerRingPaint)
+
+            innerHighlightPaint.shader = RadialGradient(
+                cx,
+                cy - buttonRadius * 0.45f,
+                buttonRadius * 0.75f,
+                intArrayOf(
+                    Color.argb(55, 255, 255, 255),
+                    Color.TRANSPARENT
+                ),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, buttonRadius * 0.88f, innerHighlightPaint)
+        }
+    }
+}
