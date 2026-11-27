@@ -3,6 +3,10 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
+        <service
+            android:name=".OverlayService"
+            android:enabled="true"
+            android:exported="false" />
         android:label="Gemini Neon Overlay"
         android:theme="@style/Theme.AppCompat.Light.NoActionBar">
 
@@ -17,7 +21,4 @@
 
     </application>
 </manifest>
-<service
-    android:name=".OverlayService"
-    android:enabled="true"
-    android:exported="false" />
+
