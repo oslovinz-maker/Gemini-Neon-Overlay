@@ -309,52 +309,78 @@ class OverlayService : Service() {
         }
 
         thread(start = true, isDaemon = true, name = "GeminiRequestThread") {
-            val reply = try {
-                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")
-                val conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 15000
-                    readTimeout = 20000
-                    doOutput = true
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    setRequestProperty("x-goog-api-key", geminiApiKey.trim())
-                }
-
-                val systemHint = "Réponds en français de façon concise et naturelle pour une lecture à voix haute."
-                val payload = JSONObject().apply {
-                    put(
-                        "contents",
-                        JSONArray().put(
-                            JSONObject().put(
-                                "parts",
-                                JSONArray().put(JSONObject().put("text", "$systemHint\n\nUtilisateur : $prompt"))
-                            )
+            val models = listOf("gemini-3.8-flash", "gemini-2.5-flash")
+            val systemHint = "Réponds en français de façon concise et naturelle pour une lecture à voix haute."
+            val payload = JSONObject().apply {
+                put(
+                    "contents",
+                    JSONArray().put(
+                        JSONObject().put(
+                            "parts",
+                            JSONArray().put(JSONObject().put("text", "$systemHint\n\nUtilisateur :$prompt"))
                         )
                     )
-                }
+                )
+            }
 
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                    writer.write(payload.toString())
-                    writer.flush()
-                }
+            var reply = "Erreur inconnue."
+            var succeeded = false
 
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-                conn.disconnect()
+            for (model in models) {
+                if (succeeded) break
 
-                if (code !in 200..299) {
-                    val errMsg = try {
-                        JSONObject(body).optJSONObject("error")?.optString("message")
-                    } catch (_: Exception) {
-                        null
+                for (attempt in 1..2) {
+                    try {
+                        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                        val conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            connectTimeout = 15000
+                            readTimeout = 20000
+                            doOutput = true
+                            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                            setRequestProperty("x-goog-api-key", geminiApiKey.trim())
+                        }
+
+                        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                            writer.write(payload.toString())
+                            writer.flush()
+                        }
+
+                        val code = conn.responseCode
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+                        conn.disconnect()
+
+                        if (code in 200..299) {
+                            reply = extractGeminiText(body)
+                            succeeded = true
+                            break
+                        } else if (code == 503 || code == 429) {
+                            val errMsg = try {
+                                JSONObject(body).optJSONObject("error")?.optString("message")
+                            } catch (_: Exception) {
+                                null
+                            }
+                            reply = "Erreur Gemini ($code) :${errMsg ?: "serveur occupé"}"
+                            if (attempt < 2) {
+                                Thread.sleep(1500L)
+                            }
+                        } else {
+                            val errMsg = try {
+                                JSONObject(body).optJSONObject("error")?.optString("message")
+                            } catch (_: Exception) {
+                                null
+                            }
+                            reply = "Erreur Gemini ($code) :${errMsg ?: body.take(140)}"
+                            break
+                        }
+                    } catch (e: Exception) {
+                        reply = "Erreur réseau : ${e.localizedMessage ?: "inconnue"}"
+                        if (attempt < 2) {
+                            Thread.sleep(1200L)
+                        }
                     }
-                    "Erreur Gemini ($code) : ${errMsg ?: body.take(140)}"
-                } else {
-                    extractGeminiText(body)
                 }
-            } catch (e: Exception) {
-                "Erreur réseau : ${e.localizedMessage ?: "inconnue"}"
             }
 
             mainHandler.post {
@@ -647,66 +673,4 @@ class OverlayService : Service() {
             val buttonRadius = min(baseRadius * (1f + voiceLevel * 0.34f + breath), maxRadius * 0.72f)
 
             val glowRadius = min(buttonRadius + (18f * d) + (voiceLevel * 22f * d), maxRadius)
-            val glowAlpha = if (isActive || isThinking) {
-                (75 + (dynamicBoost * 150)).toInt().coerceIn(0, 225)
-            } else {
-                35
-            }
-            glowPaint.shader = RadialGradient(
-                cx,
-                cy,
-                max(glowRadius, 1f),
-                intArrayOf(
-                    Color.argb(glowAlpha, Color.red(primaryColor), Color.green(primaryColor), Color.blue(primaryColor)),
-                    Color.argb(glowAlpha / 3, Color.red(secondaryColor), Color.green(secondaryColor), Color.blue(secondaryColor)),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0.25f, 0.7f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, glowRadius, glowPaint)
-
-            if ((isActive || isThinking) && peak > 0.03f) {
-                val waveRadius = min(buttonRadius + (6f * d) + (peak * 20f * d), maxRadius)
-                pulseRingPaint.color = Color.argb(
-                    (peak * 195).toInt().coerceIn(0, 200),
-                    Color.red(secondaryColor),
-                    Color.green(secondaryColor),
-                    Color.blue(secondaryColor)
-                )
-                pulseRingPaint.strokeWidth = (1.6f + peak * 2.5f) * d
-                canvas.drawCircle(cx, cy, waveRadius, pulseRingPaint)
-            }
-
-            corePaint.shader = RadialGradient(
-                cx - buttonRadius * 0.25f,
-                cy - buttonRadius * 0.25f,
-                buttonRadius * 1.2f,
-                intArrayOf(
-                    Color.parseColor("#1E293B"),
-                    Color.parseColor("#090D16")
-                ),
-                null,
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, buttonRadius, corePaint)
-
-            outerRingPaint.color = primaryColor
-            outerRingPaint.strokeWidth = (2.2f + voiceLevel * 3.2f) * d
-            canvas.drawCircle(cx, cy, buttonRadius - outerRingPaint.strokeWidth / 2f, outerRingPaint)
-
-            innerHighlightPaint.shader = RadialGradient(
-                cx,
-                cy - buttonRadius * 0.45f,
-                buttonRadius * 0.75f,
-                intArrayOf(
-                    Color.argb(55, 255, 255, 255),
-                    Color.TRANSPARENT
-                ),
-                null,
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, buttonRadius * 0.88f, innerHighlightPaint)
-        }
-    }
-}
+            val glowAlpha = if (
