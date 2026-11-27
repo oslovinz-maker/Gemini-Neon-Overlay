@@ -16,15 +16,28 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.max
@@ -33,13 +46,20 @@ import kotlin.math.sqrt
 
 class OverlayService : Service() {
 
+    private val geminiApiKey = "COLLE_TA_CLE_API_GEMINI_ICI"
+
     private lateinit var windowManager: WindowManager
     private lateinit var neonButton: NeonVoiceView
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var shouldListen = true
+    private var isInteracting = false
     private var audioRecord: AudioRecord? = null
     private var readerThread: Thread? = null
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
 
     private var smoothedLevel = 0f
     private var peakLevel = 0f
@@ -50,6 +70,13 @@ class OverlayService : Service() {
         super.onCreate()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         neonButton = NeonVoiceView(this)
+
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale.FRENCH
+                ttsReady = true
+            }
+        }
 
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -75,27 +102,47 @@ class OverlayService : Service() {
         var initialY = 0
         var initialTouchX = 0f
         var initialTouchY = 0f
+        var longPressTriggered = false
+
+        val longPressRunnable = Runnable {
+            longPressTriggered = true
+            startVoiceConversation()
+        }
 
         neonButton.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
+                    longPressTriggered = false
                     initialX = params.x
                     initialY = params.y
                     initialTouchX = event.rawX
                     initialTouchY = event.rawY
+                    mainHandler.postDelayed(longPressRunnable, 550L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = initialX + (event.rawX - initialTouchX).toInt()
-                    params.y = initialY + (event.rawY - initialTouchY).toInt()
+                    val dx = (event.rawX - initialTouchX).toInt()
+                    val dy = (event.rawY - initialTouchY).toInt()
+                    if (abs(dx) > 12 || abs(dy) > 12) {
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
+                    params.x = initialX + dx
+                    params.y = initialY + dy
                     windowManager.updateViewLayout(neonButton, params)
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    val moved = abs(event.rawX - initialTouchX) > 12 || abs(event.rawY - initialTouchY) > 12
-                    if (!moved) {
-                        toggleVoicePulse()
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (!longPressTriggered) {
+                        val moved = abs(event.rawX - initialTouchX) > 12 || abs(event.rawY - initialTouchY) > 12
+                        if (!moved && !isInteracting) {
+                            toggleVoicePulse()
+                        }
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
                     true
                 }
                 else -> false
@@ -103,6 +150,170 @@ class OverlayService : Service() {
         }
 
         windowManager.addView(neonButton, params)
+        startVoicePulse()
+    }
+
+    private fun startVoiceConversation() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            neonButton.setActiveState(false, micMissing = true)
+            return
+        }
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            speakResponse("La reconnaissance vocale n'est pas disponible sur cet appareil.")
+            return
+        }
+
+        // Coupe AudioRecord pour laisser le micro à SpeechRecognizer
+        stopAudioReaderOnly()
+        isInteracting = true
+        neonButton.setThinkingState(true)
+
+        speechRecognizer?.destroy()
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer = recognizer
+
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {
+                val lvl = ((rmsdB + 2f) / 10f).coerceIn(0f, 1f)
+                neonButton.updateVoiceLevel(lvl, max(peakLevel * 0.9f, lvl))
+            }
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+
+            override fun onError(error: Int) {
+                cleanupRecognizer()
+                speakResponse("Je n'ai pas bien entendu.")
+            }
+
+            override fun onResults(results: Bundle?) {
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val userText = matches?.firstOrNull()?.trim()
+                cleanupRecognizer()
+
+                if (userText.isNullOrEmpty()) {
+                    speakResponse("Je n'ai pas compris.")
+                    return
+                }
+
+                askGeminiAndSpeak(userText)
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fr-FR")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        }
+
+        try {
+            recognizer.startListening(intent)
+        } catch (_: Exception) {
+            cleanupRecognizer()
+            finishInteractionAndResumePulse()
+        }
+    }
+
+    private fun cleanupRecognizer() {
+        try {
+            speechRecognizer?.stopListening()
+            speechRecognizer?.destroy()
+        } catch (_: Exception) {
+        }
+        speechRecognizer = null
+    }
+
+    private fun askGeminiAndSpeak(prompt: String) {
+        if (geminiApiKey.isBlank() || geminiApiKey == "COLLE_TA_CLE_API_GEMINI_ICI") {
+            speakResponse("Ajoute ta clé API Gemini pour activer la réponse.")
+            return
+        }
+
+        thread(start = true, isDaemon = true, name = "GeminiRequestThread") {
+            val reply = try {
+                val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$geminiApiKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 15000
+                    readTimeout = 20000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                }
+
+                val systemHint = "Réponds en français de façon concise et naturelle pour une lecture à voix haute."
+                val payload = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "parts",
+                                JSONArray().put(JSONObject().put("text", "$systemHint\n\nUtilisateur : $prompt"))
+                            )
+                        )
+                    )
+                }
+
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(payload.toString())
+                    writer.flush()
+                }
+
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+                conn.disconnect()
+
+                if (code !in 200..299) {
+                    "Erreur Gemini ($code)."
+                } else {
+                    extractGeminiText(body)
+                }
+            } catch (_: Exception) {
+                "Erreur réseau en contactant Gemini."
+            }
+
+            mainHandler.post {
+                speakResponse(reply)
+            }
+        }
+    }
+
+    private fun extractGeminiText(jsonBody: String): String {
+        return try {
+            val root = JSONObject(jsonBody)
+            val candidates = root.optJSONArray("candidates") ?: return "Pas de réponse."
+            val first = candidates.optJSONObject(0) ?: return "Pas de réponse."
+            val content = first.optJSONObject("content") ?: return "Pas de réponse."
+            val parts = content.optJSONArray("parts") ?: return "Pas de réponse."
+            val text = parts.optJSONObject(0)?.optString("text")?.trim()
+            if (text.isNullOrEmpty()) "Pas de réponse." else text
+        } catch (_: Exception) {
+            "Réponse illisible."
+        }
+    }
+
+    private fun speakResponse(text: String) {
+        val engine = tts
+        if (engine != null && ttsReady) {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, "gemini_reply_id")
+            // Relance le mode pulse après un délai estimé selon la longueur de la réponse
+            val estimatedMs = (text.length * 65L).coerceIn(1800L, 12000L)
+            mainHandler.postDelayed({ finishInteractionAndResumePulse() }, estimatedMs)
+        } else {
+            finishInteractionAndResumePulse()
+        }
+    }
+
+    private fun finishInteractionAndResumePulse() {
+        neonButton.setThinkingState(false)
+        isInteracting = false
         startVoicePulse()
     }
 
@@ -184,7 +395,7 @@ class OverlayService : Service() {
 
         readerThread = thread(start = true, isDaemon = true, name = "NeonAudioLevelThread") {
             val pcmBuffer = ShortArray(bufferSize / 2)
-            while (shouldListen) {
+            while (shouldListen && !isInteracting) {
                 val readCount = try {
                     recorder.read(pcmBuffer, 0, pcmBuffer.size)
                 } catch (_: Exception) {
@@ -198,12 +409,10 @@ class OverlayService : Service() {
                         sumSquares += s * s
                     }
                     val rms = sqrt(sumSquares / readCount).toFloat()
-
-                    // Sensibilité réglée pour la voix parlée
                     val normalized = ((rms - 120f) / 2400f).coerceIn(0f, 1f)
 
                     mainHandler.post {
-                        if (!shouldListen) return@post
+                        if (!shouldListen || isInteracting) return@post
                         smoothedLevel = if (normalized > smoothedLevel) {
                             smoothedLevel + (normalized - smoothedLevel) * 0.65f
                         } else {
@@ -251,7 +460,14 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        cleanupRecognizer()
         stopVoicePulse()
+        try {
+            tts?.stop()
+            tts?.shutdown()
+        } catch (_: Exception) {
+        }
         if (::windowManager.isInitialized && ::neonButton.isInitialized) {
             try {
                 windowManager.removeView(neonButton)
@@ -270,6 +486,7 @@ class OverlayService : Service() {
         private var idlePhase = 0f
         private var isActive = true
         private var isMicMissing = false
+        private var isThinking = false
 
         private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val pulseRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -287,7 +504,7 @@ class OverlayService : Service() {
             interpolator = AccelerateDecelerateInterpolator()
             addUpdateListener { anim ->
                 idlePhase = anim.animatedValue as Float
-                if (isActive) {
+                if (isActive || isThinking) {
                     invalidate()
                 }
             }
@@ -307,6 +524,11 @@ class OverlayService : Service() {
             invalidate()
         }
 
+        fun setThinkingState(thinking: Boolean) {
+            isThinking = thinking
+            invalidate()
+        }
+
         fun updateVoiceLevel(level: Float, peakLevel: Float) {
             voiceLevel = level
             peak = peakLevel
@@ -322,16 +544,18 @@ class OverlayService : Service() {
 
             val primaryColor = when {
                 isMicMissing -> Color.parseColor("#FF9E2C")
+                isThinking -> Color.parseColor("#38BDF8")
                 isActive -> Color.parseColor("#00F5FF")
                 else -> Color.parseColor("#64748B")
             }
             val secondaryColor = when {
                 isMicMissing -> Color.parseColor("#FF4D6D")
+                isThinking -> Color.parseColor("#C084FC")
                 isActive -> Color.parseColor("#8B5CF6")
                 else -> Color.parseColor("#475569")
             }
 
-            val breath = if (isActive) {
+            val breath = if (isActive || isThinking) {
                 ((kotlin.math.sin(idlePhase.toDouble()) + 1.0) * 0.5).toFloat() * 0.08f
             } else {
                 0f
@@ -342,7 +566,7 @@ class OverlayService : Service() {
             val buttonRadius = min(baseRadius * (1f + voiceLevel * 0.34f + breath), maxRadius * 0.72f)
 
             val glowRadius = min(buttonRadius + (18f * d) + (voiceLevel * 22f * d), maxRadius)
-            val glowAlpha = if (isActive) {
+            val glowAlpha = if (isActive || isThinking) {
                 (75 + (dynamicBoost * 150)).toInt().coerceIn(0, 225)
             } else {
                 35
@@ -361,7 +585,7 @@ class OverlayService : Service() {
             )
             canvas.drawCircle(cx, cy, glowRadius, glowPaint)
 
-            if (isActive && peak > 0.03f) {
+            if ((isActive || isThinking) && peak > 0.03f) {
                 val waveRadius = min(buttonRadius + (6f * d) + (peak * 20f * d), maxRadius)
                 pulseRingPaint.color = Color.argb(
                     (peak * 195).toInt().coerceIn(0, 200),
