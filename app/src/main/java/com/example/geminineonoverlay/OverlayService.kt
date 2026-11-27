@@ -464,7 +464,7 @@ class OverlayService : Service() {
         }
 
         thread(start = true, isDaemon = true, name = "GeminiRequestThread") {
-            val models = listOf("gemini-3.8-flash", "gemini-2.5-flash")
+            val model = "gemini-3.8-flash"
             val systemHint = "Réponds en français de façon concise et naturelle pour une lecture à voix haute."
             val payload = JSONObject().apply {
                 put(
@@ -479,61 +479,55 @@ class OverlayService : Service() {
             }
 
             var reply = "Erreur inconnue."
-            var succeeded = false
 
-            for (model in models) {
-                if (succeeded) break
+            for (attempt in 1..3) {
+                try {
+                    val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                    val conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 15000
+                        readTimeout = 20000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        setRequestProperty("x-goog-api-key", geminiApiKey.trim())
+                    }
 
-                for (attempt in 1..2) {
-                    try {
-                        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-                        val conn = (url.openConnection() as HttpURLConnection).apply {
-                            requestMethod = "POST"
-                            connectTimeout = 15000
-                            readTimeout = 20000
-                            doOutput = true
-                            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                            setRequestProperty("x-goog-api-key", geminiApiKey.trim())
+                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                        writer.write(payload.toString())
+                        writer.flush()
+                    }
+
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+                    conn.disconnect()
+
+                    if (code in 200..299) {
+                        reply = extractGeminiText(body)
+                        break
+                    } else if (code == 503 || code == 429) {
+                        val errMsg = try {
+                            JSONObject(body).optJSONObject("error")?.optString("message")
+                        } catch (_: Exception) {
+                            null
                         }
-
-                        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                            writer.write(payload.toString())
-                            writer.flush()
+                        reply = "Erreur Gemini ($code) : ${errMsg ?: "serveur occupé"}"
+                        if (attempt < 3) {
+                            Thread.sleep(attempt * 1500L)
                         }
-
-                        val code = conn.responseCode
-                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                        val body = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
-                        conn.disconnect()
-
-                        if (code in 200..299) {
-                            reply = extractGeminiText(body)
-                            succeeded = true
-                            break
-                        } else if (code == 503 || code == 429) {
-                            val errMsg = try {
-                                JSONObject(body).optJSONObject("error")?.optString("message")
-                            } catch (_: Exception) {
-                                null
-                            }
-                            reply = "Erreur Gemini ($code) : ${errMsg ?: "serveur occupé"}"
-                            if (attempt < 2) {
-                                Thread.sleep(1500L)
-                            }
-                        } else {
-                            val errMsg = try {
-                                JSONObject(body).optJSONObject("error")?.optString("message")
-                            } catch (_: Exception) {
-                                null
-                            }
-                            reply = "Erreur Gemini ($code) : ${errMsg ?: body.take(140)}"
-                            break
+                    } else {
+                        val errMsg = try {
+                            JSONObject(body).optJSONObject("error")?.optString("message")
+                        } catch (_: Exception) {
+                            null
                         }
-                    } catch (e: Exception) {
-                        reply = "Erreur réseau : ${e.localizedMessage ?: "inconnue"}"
-                        if (attempt < 2) {
-                            Thread.sleep(1200L)
-                        }
+                        reply = "Erreur Gemini ($code) : ${errMsg ?: body.take(140)}"
+                        break
+                    }
+                } catch (e: Exception) {
+                    reply = "Erreur réseau : ${e.localizedMessage ?: "inconnue"}"
+                    if (attempt < 3) {
+                        Thread.sleep(attempt * 1200L)
                     }
                 }
             }
